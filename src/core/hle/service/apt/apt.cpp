@@ -222,11 +222,21 @@ static bool DecompressLZ11(const u8* in, std::size_t in_size, u8* out,
 }
 
 bool Module::LoadSharedFont() {
-    u8 region_code = 0;
-    if (const auto res = Service::CFG::GetRegionCode(region_code);
-        res.IsError()) {
-        LOG_ERROR(Service_APT, "Failed to get region code");
-        return false;
+    auto cfg = Service::CFG::GetModule(system);
+    u8 region_code;
+    switch (cfg->GetRegionValue(false)) {
+    case 4: // CHN
+        region_code = 2;
+        break;
+    case 5: // KOR
+        region_code = 3;
+        break;
+    case 6: // TWN
+        region_code = 4;
+        break;
+    default: // JPN/EUR/USA
+        region_code = 1;
+        break;
     }
 
     const std::string path =
