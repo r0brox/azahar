@@ -154,60 +154,123 @@ void Module::APTInterface::Initialize(Kernel::HLERequestContext& ctx) {
     }
 }
 
-static u32 DecompressLZ11(const u8* in, u8* out) {
-    u32_le decompressed_size;
-    std::memcpy(&decompressed_size, in, sizeof(u32));
-    in += 4;
+static bool DecompressLZ11(const u8* in, std::size_t in_size, u8* out,
+                           std::size_t out_capacity, u32& decompressed_size) {
+    if (!in || !out || in_size < 4 || in[0] != 0x11)
+        return false;
 
-    u8 type = decompressed_size & 0xFF;
-    ASSERT(type == 0x11);
-    decompressed_size >>= 8;
+    decompressed_size = in[1] | (in[2] << 8) | (in[3] << 16);
 
-    u32 current_out_size = 0;
-    u8 flags = 0, mask = 1;
-    while (current_out_size < decompressed_size) {
-        if (mask == 1) {
-            flags = *(in++);
-            mask = 0x80;
-        } else {
-            mask >>= 1;
-        }
+    if (decompressed_size == 0 || decompressed_size > out_capacity)
+        return false;
 
-        if (flags & mask) {
-            u8 byte1 = *(in++);
-            u32 length = byte1 >> 4;
+    std::size_t src = 4;
+    std::size_t dst = 0;
+
+    while (dst < decompressed_size) {
+        if (src >= in_size)
+            return false;
+
+        const u8 flags = in[src++];
+
+        for (int i = 7; i >= 0 && dst < decompressed_size; --i) {
+            if (!(flags & (1 << i))) {
+                if (src >= in_size)
+                    return false;
+                out[dst++] = in[src++];
+                continue;
+            }
+
+            if (src + 1 >= in_size)
+                return false;
+
+            const u8 b1 = in[src++];
+            const u8 b2 = in[src++];
+
+            u32 length;
             u32 offset;
-            if (length == 0) {
-                u8 byte2 = *(in++);
-                u8 byte3 = *(in++);
-                length = (((byte1 & 0x0F) << 4) | (byte2 >> 4)) + 0x11;
-                offset = (((byte2 & 0x0F) << 8) | byte3) + 0x1;
-            } else if (length == 1) {
-                u8 byte2 = *(in++);
-                u8 byte3 = *(in++);
-                u8 byte4 = *(in++);
-                length = (((byte1 & 0x0F) << 12) | (byte2 << 4) | (byte3 >> 4)) + 0x111;
-                offset = (((byte3 & 0x0F) << 8) | byte4) + 0x1;
+
+            if ((b1 >> 4) == 0) {
+                if (src >= in_size)
+                    return false;
+                const u8 b3 = in[src++];
+                length = (((b1 & 0x0F) << 4) | (b2 >> 4)) + 0x11;
+                offset = (((b2 & 0x0F) << 8) | b3) + 1;
+            } else if ((b1 >> 4) == 1) {
+                if (src + 1 >= in_size)
+                    return false;
+                const u8 b3 = in[src++];
+                const u8 b4 = in[src++];
+                length = (((b1 & 0x0F) << 12) | (b2 << 4) | (b3 >> 4)) + 0x111;
+                offset = (((b3 & 0x0F) << 8) | b4) + 1;
             } else {
-                u8 byte2 = *(in++);
-                length = (byte1 >> 4) + 0x1;
-                offset = (((byte1 & 0x0F) << 8) | byte2) + 0x1;
+                length = (b1 >> 4) + 1;
+                offset = (((b1 & 0x0F) << 8) | b2) + 1;
             }
 
-            for (u32 i = 0; i < length; i++) {
-                *out = *(out - offset);
-                ++out;
-            }
+            if (offset > dst || dst + length > decompressed_size)
+                return false;
 
-            current_out_size += length;
-        } else {
-            *(out++) = *(in++);
-            current_out_size++;
+            for (u32 j = 0; j < length; ++j) {
+                out[dst] = out[dst - offset];
+                ++dst;
+            }
         }
     }
-    return decompressed_size;
+
+    return true;
 }
 
+bool Module::LoadSharedFont() {
+    u8 region_code = 0;
+    if (const auto res = Service::CFG::GetRegionCode(region_code);
+        res.IsError()) {
+        LOG_ERROR(Service_APT, "Failed to get region code");
+        return false;
+    }
+
+    const std::string path =
+        FileUtil::GetUserPath(FileUtil::UserPath::SysDataDir) +
+        "PopHappiness.bcfnt.lz";
+
+    FileUtil::IOFile file(path, "rb");
+    if (!file.IsOpen()) {
+        LOG_ERROR(Service_APT, "Custom shared font not found: {}", path);
+        return false;
+    }
+
+    const auto file_size = file.GetSize();
+    if (file_size < 4 || file_size > 8 * 1024 * 1024) {
+        LOG_ERROR(Service_APT, "Invalid custom shared font size");
+        return false;
+    }
+
+    std::vector<u8> compressed(static_cast<std::size_t>(file_size));
+    if (!file.ReadBytes(compressed.data(), compressed.size())) {
+        LOG_ERROR(Service_APT, "Failed to read custom shared font");
+        return false;
+    }
+
+    u32 decompressed_size = 0;
+    u8* font_data = shared_font_mem->GetPointer(0x80);
+
+    if (!DecompressLZ11(compressed.data(), compressed.size(), font_data,
+                        0x332000 - 0x80, decompressed_size)) {
+        LOG_ERROR(Service_APT, "Failed to decompress custom shared font");
+        return false;
+    }
+
+    u8* header = shared_font_mem->GetPointer();
+    std::memset(header, 0, 0x80);
+    header[0] = 2;
+    header[1] = region_code;
+    std::memcpy(header + 4, &decompressed_size, sizeof(decompressed_size));
+
+    font_data[3] = 'U';
+
+    LOG_INFO(Service_APT, "Loaded custom shared font: {}", path);
+    return true;
+}
 bool Module::LoadSharedFont() {
     auto cfg = Service::CFG::GetModule(system);
     u8 font_region_code;
